@@ -55,6 +55,33 @@ curl --fail http://127.0.0.1:18313/api/auth/login \
 
 验证容量 0、5 和全部候选，检查区段覆盖计数和窗口起止，再把测量时长设置成同一个值，以验证不足拟合数据的失败行为。
 
+## 两路补测与尾率校准
+
+整批各坡段超过模型阈值的比例若只补测最慢的观测会系统性偏高，因此补测采用可并发确认的两路抽样：
+
+- **重点单（focus）**：模型 `review` 标记的稀有尾部观测全部下发，入样概率为 1，按尾概率稀少度排序。
+- **随机单（random）**：每个坡段在尾部观测框内做无放回随机抽样（SRSWOR），用带种子的洗牌保证同一轮计划可复现。
+
+两路抽中同一观测只拍一次：随机框先剔除重点观测，省下的名额按坡段均衡再分配给仍缺随机样本的坡段。已下发的轮次照常有效，重复请求 `(run_id, capacity)` 返回同一份计划。
+
+### 接口
+
+审批通过后由分析员开启补测轮次，容量 0–500：
+
+```
+POST /api/runs/{run_id}/remeasurement-rounds?capacity=30
+GET  /api/runs/{run_id}/remeasurement-rounds
+GET  /api/runs/{run_id}/remeasurement-rounds/{round_id}
+POST /api/runs/{run_id}/remeasurement-rounds/{round_id}/returns
+GET  /api/runs/{run_id}/remeasurement-rounds/{round_id}/results
+```
+
+- 轮次详情 `plan` 可回读发布用的 `threshold_minutes`、两路 `strands`、逐坡段抽样信息以及每个观测的 `inclusion_probabilities`。
+- 回单按原单接收：晚到记录只要对应已下发观测即照常收录；重试同一观测由 `(round_id, observation_id)` 主键保证只计第一次，重复在结果的 `rejected` 中标注 `duplicate_retry_ignored`；从未下发的观测以 `order_not_issued` 拒收。
+- 全部订单回齐后轮次自动置为 `complete`。结果按整套抽法的入样概率校准尾率：坡段用 Hájek 比率估计 `Σ(y/π)/Σ(1/π)`，随机单方差带有限总体校正，重点单 π=1 不计抽样方差；跨坡段按随机框规模加权汇总并给出标准误差。
+- 某坡段随机框存在但一个随机样本都没抽到（非重点尾部观测入样机会为零）时，该坡段进入 `held_sectors`，其 `tail_rate` 为 `null`、`estimator` 为 `withheld`，暂缓发布尾率；`coverage_population` 标明合并尾率覆盖 `all_sectors` 还是 `published_sectors`。
+- 未完成轮次也可读取结果，`complete=false` 且 `outstanding_orders` 列出待回订单。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -70,10 +97,11 @@ curl --fail http://127.0.0.1:18313/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本。`sampling.py` 实现重点+随机两路抽样、去重与名额再分配，`calibration.py` 负责回单去重、回齐判定与按入样概率的尾率校准。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。补测轮次与回单见 `remeasurement*`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/migrations/` 保存数据库约束（`002_remeasurement.sql` 建补测轮次与回单表）。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/tests/` 为不依赖外部服务的域与服务测试：`python3 tests/domain_sampling_test.py`、`tests/domain_fixture_flow_test.py` 只依赖 numpy/scipy；`tests/service_route_test.py` 用内存 stub 替换 PostgreSQL/Redis/JWT 验证服务编排与 HTTP 装配。
 
 本地开发使用 Python 3.11.2，容器构建时验证补丁版本。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 
